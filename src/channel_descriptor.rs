@@ -89,10 +89,14 @@ impl ChannelDescriptor {
                     warn!(payload = %string, "Failed to parse payload as JSON5");
                     return None;
                 };
-                // Foxglove does not support non-object messages
-                if !value.is_object() {
-                    return None;
-                }
+                let value = match value {
+                    Value::Object(_) => value,
+                    // No type to describe yet
+                    Value::Null => return None,
+                    // One topic per message field, already in the topic of the whole message
+                    _ if topic.starts_with(MAVLINK_TOPIC) => return None,
+                    value => json!({ WRAPPER_KEY: value }),
+                };
                 let schema_name = match schema {
                     Some(name) => name.to_owned(),
                     None => topic.replace('/', "."),
@@ -154,6 +158,29 @@ impl fmt::Display for MessageEncoding {
     }
 }
 
+const MAVLINK_TOPIC: &str = "mavlink/";
+const WRAPPER_KEY: &str = "value";
+
+/// Whether the encoding is JSON, with or without a schema name after it.
+pub fn is_json(encoding: &Encoding) -> bool {
+    let encoding = Cow::from(encoding);
+    encoding.split(';').next() == Some(&*Cow::from(Encoding::APPLICATION_JSON))
+}
+
+/// Foxglove only supports JSON messages that are objects, so any other value is stored as `{"value": <payload>}`.
+pub fn wrap_non_object_json(payload: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
+    if payload.trim_ascii_start().starts_with(b"{") {
+        return payload;
+    }
+    let value = std::str::from_utf8(&payload)
+        .ok()
+        .and_then(|string| serde_json5::from_str::<Value>(string).ok());
+    match value {
+        None | Some(Value::Object(_)) => payload,
+        Some(value) => Cow::Owned(json!({ WRAPPER_KEY: value }).to_string().into_bytes()),
+    }
+}
+
 const MSGS_DIR: include_dir::Dir = include_dir::include_dir!("src/external/zBlueberry/msgs");
 
 #[instrument(skip_all)]
@@ -204,5 +231,78 @@ fn create_schema(value: &Value) -> Value {
                 .collect();
             json!({ "type": "object", "properties": properties })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json_schema(topic: &str, payload: &str) -> Option<Value> {
+        let payload = ZBytes::from(payload);
+        let descriptor =
+            ChannelDescriptor::new(topic, &Encoding::APPLICATION_JSON, &payload, None)?;
+        assert_eq!(descriptor.message_encoding, MessageEncoding::Json);
+        let schema = descriptor.schema?.content?.data;
+        Some(serde_json::from_str(&schema).unwrap())
+    }
+
+    fn wrap(payload: &str) -> String {
+        String::from_utf8(wrap_non_object_json(payload.as_bytes().into()).into_owned()).unwrap()
+    }
+
+    #[test]
+    fn object_is_described_and_stored_as_it_is() {
+        let payload = r#" {"usage": 1.5}"#;
+        assert_eq!(
+            json_schema("services/a", payload).unwrap(),
+            json!({ "type": "object", "properties": { "usage": { "type": "number" } } })
+        );
+        assert_eq!(wrap(payload), payload);
+        assert_eq!(wrap("/* json5 */ {a: 1}"), "/* json5 */ {a: 1}");
+    }
+
+    #[test]
+    fn non_object_is_described_and_stored_in_a_wrapper() {
+        let cases = [
+            (
+                r#"[{"usage": 1.5}]"#,
+                json!({ "type": "array", "items": { "type": "object", "properties": { "usage": { "type": "number" } } } }),
+            ),
+            ("[]", json!({ "type": "array", "items": {} })),
+            ("1767000000", json!({ "type": "integer" })),
+            ("1.5", json!({ "type": "number" })),
+            ("true", json!({ "type": "boolean" })),
+            (r#""text""#, json!({ "type": "string" })),
+        ];
+        for (payload, schema) in cases {
+            assert_eq!(
+                json_schema("services/a", payload).unwrap(),
+                json!({ "type": "object", "properties": { "value": schema } })
+            );
+            let stored: Value = serde_json::from_str(&wrap(payload)).unwrap();
+            let original: Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(stored, json!({ "value": original }));
+        }
+    }
+
+    #[test]
+    fn mavlink_field_and_null_do_not_create_a_channel() {
+        assert!(json_schema("mavlink/1/1/ATTITUDE/roll", "0.5").is_none());
+        assert!(json_schema("mavlink/1/1/HEARTBEAT/type", r#"{"type": "A"}"#).is_some());
+        assert!(json_schema("services/a", "null").is_none());
+    }
+
+    #[test]
+    fn json_is_recognized_with_a_schema_name() {
+        assert!(is_json(&Encoding::APPLICATION_JSON));
+        assert!(is_json(&Encoding::APPLICATION_JSON.with_schema("Disks")));
+        assert!(!is_json(&Encoding::APPLICATION_CDR));
+        assert!(!is_json(&Encoding::APPLICATION_OCTET_STREAM));
+    }
+
+    #[test]
+    fn invalid_json_is_stored_as_it_is() {
+        assert_eq!(wrap("[1, "), "[1, ");
     }
 }

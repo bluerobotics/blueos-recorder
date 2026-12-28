@@ -5,7 +5,7 @@ use tracing::*;
 use zenoh::{Config, Session, handlers::FifoChannelHandler, pubsub::Subscriber, sample::Sample};
 
 use crate::{
-    channel_descriptor::ChannelDescriptor,
+    channel_descriptor::{ChannelDescriptor, is_json, wrap_non_object_json},
     mavlink::{RAW_MAVLINK_OUT_TOPIC, vehicle::VehicleArmGate},
     mcap::Mcap,
 };
@@ -113,13 +113,15 @@ impl Service {
                 .timestamp()
                 .map(|ts| ts.get_time().as_nanos())
                 .unwrap_or(log_time);
-            if let Err(error) = self.mcap.write_message(
-                topic,
-                log_time,
-                publish_time,
-                &payload.to_bytes(),
-                new_channel,
-            ) {
+            let payload = if is_json(encoding) {
+                wrap_non_object_json(payload.to_bytes())
+            } else {
+                payload.to_bytes()
+            };
+            if let Err(error) =
+                self.mcap
+                    .write_message(topic, log_time, publish_time, &payload, new_channel)
+            {
                 error!(%error, "Failed to write MCAP message");
                 continue;
             }
